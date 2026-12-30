@@ -314,6 +314,68 @@ def test_tape_transport_works_with_client_stream_and_no_double_interception(
         session.assert_call_count(1)
 
 
+@pytest.mark.parametrize("ending", ["item", "terminal", "both"])
+def test_responses_stream_reconciles_item_id_without_added_event(ending: str) -> None:
+    item = {
+        "type": "function_call",
+        "id": "fc_1",
+        "call_id": "call_1",
+        "name": "weather",
+        "arguments": "{}",
+    }
+    events: list[dict[str, object]] = [
+        {
+            "type": "response.function_call_arguments.done",
+            "item_id": "fc_1",
+            "output_index": 0,
+            "name": "weather",
+            "arguments": "{}",
+        }
+    ]
+    if ending != "terminal":
+        events.append({"type": "response.output_item.done", "output_index": 0, "item": item})
+    if ending != "item":
+        events.append({"type": "response.completed", "response": {"output": [item]}})
+
+    summary = parse_llm_interaction(
+        "https://api.openai.com/v1/responses",
+        {},
+        None,
+        stream_chunks=[f"data: {json.dumps(event)}\n\n" for event in events],
+        content_type="text/event-stream",
+    )
+    assert [(tc.name, tc.call_id) for tc in summary.tool_calls] == [("weather", "call_1")]
+
+
+def test_responses_stream_keeps_parallel_calls_when_ids_arrive_late() -> None:
+    first = {
+        "type": "custom_tool_call",
+        "id": "ct_1",
+        "call_id": "a",
+        "name": "format",
+        "input": "x",
+    }
+    second = {**first, "id": "ct_2", "call_id": "b"}
+    events = [
+        {
+            "type": "response.custom_tool_call_input.done",
+            "item_id": "ct_1",
+            "name": "format",
+            "input": "x",
+        },
+        {"type": "response.output_item.done", "item": second},
+        {"type": "response.incomplete", "response": {"output": [first]}},
+    ]
+    summary = parse_llm_interaction(
+        "https://api.openai.com/v1/responses",
+        {},
+        None,
+        stream_chunks=[f"data: {json.dumps(event)}\n\n" for event in events],
+        content_type="text/event-stream",
+    )
+    assert [tc.call_id for tc in summary.tool_calls] == ["a", "b"]
+
+
 def test_responses_stream_keeps_distinct_calls_across_sparse_snapshots() -> None:
     first = {"type": "custom_tool_call", "id": "ct_1", "call_id": "a", "name": "format"}
     second = {"type": "custom_tool_call", "id": "ct_2", "call_id": "b", "name": "format"}

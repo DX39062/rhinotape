@@ -754,7 +754,7 @@ def _completed_response_calls(
         # A full terminal snapshot gives the canonical order even if earlier
         # events were missing. A sparse one must not drop completed calls.
         final_ids = {call.call_id for call in terminal}
-        if all(call is None or call.call_id in final_ids for call in streamed.values()):
+        if all(call is None or key in final_ids for key, call in streamed.items()):
             return terminal
         for call in terminal:
             streamed[call.call_id or len(streamed)] = call
@@ -786,6 +786,17 @@ def _parse_openai_sse(
     # Reserve positions when calls start, since parallel calls can finish out
     # of order. Only completed calls should appear in the replay summary.
     responses_calls: dict[str | int, ToolCall | None] = {}
+
+    def reconcile_call_id(item: dict[str, Any]) -> None:
+        nonlocal responses_calls
+        item_id = _as_optional_str(item.get("id"))
+        call_id = _as_optional_str(item.get("call_id"))
+        if item_id and call_id and item_id != call_id and item_id in responses_calls:
+            # Without output_item.added, the arguments event only knew the item ID.
+            # Rename that slot in place so a late ID cannot reorder parallel calls.
+            responses_calls = {
+                call_id if key == item_id else key: value for key, value in responses_calls.items()
+            }
 
     for _ev, payload in events:
         if not isinstance(payload, dict):
@@ -822,6 +833,7 @@ def _parse_openai_sse(
         ):
             if ptype == "response.output_item.done":
                 item = _as_dict(payload.get("item"))
+                reconcile_call_id(item)
             else:
                 item_id = _as_optional_str(payload.get("item_id"))
                 tracked = responses_items.get(item_id, {}) if item_id else {}
@@ -844,6 +856,12 @@ def _parse_openai_sse(
         ):
             response = payload["response"]
             response = {**response, "model": _extract_model_name(response.get("model"), model)}
+            for item in _as_list(response.get("output")):
+                if isinstance(item, dict) and item.get("type") in (
+                    "function_call",
+                    "custom_tool_call",
+                ):
+                    reconcile_call_id(item)
             summary = _parse_openai_json(url, request_body, response, custom_pricing)
             return LLMCallSummary(
                 provider="openai",
